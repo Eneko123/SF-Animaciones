@@ -1,7 +1,7 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
 
-public enum PlayerState { Grounded, Airborne, Ledge }
+public enum PlayerState { Grounded, Airborne, Ledge, Climbing }
 
 [RequireComponent(typeof(PlayerInput))]
 [RequireComponent(typeof(CharacterController))]
@@ -20,35 +20,35 @@ public class Player : MonoBehaviour
     [SerializeField] private float coyoteTime = 0.1f;
 
     [Header("Suelo")]
-    [SerializeField] private LayerMask groundMask = ~0;
+    [SerializeField] private LayerMask groundMask = ~0;   // todo menos la capa Player
     [SerializeField] private float groundCheckDistance = 0.05f;
     [SerializeField] private float maxFallSpeed = -30f;
 
-    [Header("Cornisa")]
-    [Tooltip("Hijo DIRECTO del personaje (no de un hueso), colocado entre las manos con Hanging Idle")]
+    [Header("Cornisa - agarre")]
+    [Tooltip("Hijo DIRECTO del personaje (no de un hueso), entre las manos con Hanging Idle")]
     [SerializeField] private Transform gripPoint;
     [SerializeField] private float hangDistance = 0.2f;
     [SerializeField] private float grabCooldown = 0.3f;
-    [SerializeField] private float shimmySpeed = 0.8f;
     [SerializeField] private float grabBlendTime = 0.15f;
+    [SerializeField] private float shimmySpeed = 0.8f;
+    [SerializeField] private float shimmyYOffset = 0f;
 
-    [Header("Sensor de cornisa")]
+    [Header("Cornisa - sensor")]
     [SerializeField] private float sensorRadius = 0.4f;
     [SerializeField] private float sensorForward = 0.2f;
     [SerializeField] private LayerMask ledgeMask = ~0;
-    private readonly Collider[] hits = new Collider[8];
+    [SerializeField] private float maxHandsAboveEdge = 0.25f;
+    [SerializeField] private float maxHandsBelowEdge = 0.9f;
+    [SerializeField] private float maxGrabDistance = 1.5f;
 
-    [Header("Condiciones de agarre")]
-    [SerializeField] private float maxHandsAboveEdge = 0.1f;   // cuanto pueden estar las manos POR ENCIMA del borde
-    [SerializeField] private float maxHandsBelowEdge = 0.6f;   // cuanto pueden estar POR DEBAJO
-    [SerializeField] private float maxGrabDistance = 1f;       // distancia horizontal a la pared
-
-    [Header("Parche shimmy (poner a 0 si usas IK)")]
-    [SerializeField] private float shimmyYOffset = 0f;
+    [Header("Cornisa - subir")]
+    [SerializeField] private float climbDuration = 1.8f;
+    [SerializeField] private float verticalPhase = 0.65f;
+    [SerializeField] private float topInset = 0.4f;   // cuanto se adentra sobre la cornisa al subir
 
     // --- Cornisa ---
-    private Ledge nearbyLedge;
     private Ledge currentLedge;
+    private Ledge ignoredLedge;      // la cornisa de la que te acabas de soltar: no se reagarra hasta aterrizar
     private float ledgeT;
     private float nextGrabTime;
     private Vector3 localGripOffset;
@@ -56,6 +56,11 @@ public class Player : MonoBehaviour
     private Vector3 grabStartPos;
     private Quaternion grabStartRot;
     private float shimmyAmount;
+    private readonly Collider[] hits = new Collider[8];
+
+    // --- Subida ---
+    private float climbTimer;
+    private Vector3 climbStart, climbEnd;
 
     // --- Estado general ---
     private bool groundedNow;
@@ -77,7 +82,7 @@ public class Player : MonoBehaviour
     private bool jumpHeld;
     private float holdTimer;
 
-    // Lectura para otros scripts (IK de manos, etc.)
+    // Lectura para otros scripts
     public bool IsOnLedge => state == PlayerState.Ledge;
     public bool LedgeReady => state == PlayerState.Ledge && grabBlend >= 1f;
     public Ledge CurrentLedge => currentLedge;
@@ -89,18 +94,23 @@ public class Player : MonoBehaviour
     {
         controller = GetComponent<CharacterController>();
         animator = GetComponentInChildren<Animator>();
-
-        // Offset del punto de agarre, calculado UNA vez en espacio local
         localGripOffset = transform.InverseTransformPoint(gripPoint.position);
     }
 
     private void Update()
     {
+        // Estados que NO usan locomoción: salen antes de UpdateGroundState,
+        // que es quien reescribe 'state' en cada frame.
         if (state == PlayerState.Ledge) { UpdateLedge(); return; }
+        if (state == PlayerState.Climbing) { UpdateClimb(); return; }
+
+        // Red de seguridad: en locomoción el controller siempre debe estar activo
+        if (!controller.enabled) controller.enabled = true;
 
         UpdateGroundState();
+        if (groundedNow) ignoredLedge = null;
 
-        if (state == PlayerState.Airborne && verticalVelocity <= 0f && Time.time >= nextGrabTime)
+        if (state == PlayerState.Airborne && verticalVelocity <= 1f && Time.time >= nextGrabTime)
         {
             Ledge candidate = FindLedge();
             if (candidate != null && CanGrab(candidate))
@@ -189,7 +199,7 @@ public class Player : MonoBehaviour
         }
     }
 
-    // ---------- Cornisa ----------
+    // ---------- Detección de cornisa ----------
     private Ledge FindLedge()
     {
         Vector3 center = gripPoint.position + transform.forward * sensorForward;
@@ -200,7 +210,7 @@ public class Player : MonoBehaviour
         for (int i = 0; i < n; i++)
         {
             Ledge l = hits[i].GetComponentInParent<Ledge>();
-            if (l == null) continue;
+            if (l == null || l == ignoredLedge) continue;
             float d = Vector3.Distance(l.ClosestPoint(gripPoint.position), gripPoint.position);
             if (d < bestDist) { bestDist = d; best = l; }
         }
@@ -211,19 +221,17 @@ public class Player : MonoBehaviour
     {
         Vector3 edge = ledge.ClosestPoint(gripPoint.position);
 
-        // 1. Las manos no pueden estar por encima del borde (evita agarrarse estando encima)
         float handsToEdge = edge.y - gripPoint.position.y;   // positivo = manos por debajo
         if (handsToEdge < -maxHandsAboveEdge || handsToEdge > maxHandsBelowEdge) return false;
 
-        // 2. Debes estar en el lado de la normal
         Vector3 toPlayer = transform.position - edge;
         if (Vector3.Dot(toPlayer, ledge.Normal) < 0f) return false;
 
-        // 3. Cerca de la pared en horizontal
         Vector3 flat = Vector3.ProjectOnPlane(toPlayer, Vector3.up);
         return flat.magnitude < maxGrabDistance;
     }
 
+    // ---------- Cornisa: agarrar, moverse, soltarse ----------
     private void GrabLedge(Ledge ledge)
     {
         currentLedge = ledge;
@@ -233,16 +241,17 @@ public class Player : MonoBehaviour
         jumpHeld = false;
         ledgeT = ledge.GetT(gripPoint.position);
 
-        // El CharacterController se apaga UNA vez mientras cuelgas
         controller.enabled = false;
 
-        // Empieza la mezcla suave desde donde estamos
         grabStartPos = transform.position;
         grabStartRot = transform.rotation;
         grabBlend = 0f;
         shimmyAmount = 0f;
 
+        // Limpia cualquier resto de un intento anterior
         animator.ResetTrigger("Jump");
+        animator.ResetTrigger("ClimbUp");
+        animator.SetBool("Climbing", false);
         animator.SetBool("Grounded", false);
         animator.SetFloat("Shimmy", 0f);
         animator.SetBool("Hanging", true);
@@ -260,8 +269,9 @@ public class Player : MonoBehaviour
         bool blending = grabBlend < 1f;
         float h = (canPlayerMove && !blending) ? moveInput.x : 0f;
 
-        // Si sale invertido, usa -h
-        float dir = h;
+        // D = derecha del personaje, sea cual sea la orientación del eje de la cornisa
+        float side = Mathf.Sign(Vector3.Dot(transform.right, currentLedge.Axis));
+        float dir = h * side;
 
         float length = Vector3.Distance(currentLedge.left.position, currentLedge.right.position);
         float newT = Mathf.Clamp01(ledgeT + (dir * shimmySpeed * Time.deltaTime) / length);
@@ -285,37 +295,105 @@ public class Player : MonoBehaviour
         transform.SetPositionAndRotation(pos, rot);
     }
 
-    //public void ReleaseLedge()
-    //{
-    //    if (state != PlayerState.Ledge) return;
+    public void ReleaseLedge()
+    {
+        if (state != PlayerState.Ledge) return;
 
-    //    controller.enabled = true;
-    //    animator.SetBool("Hanging", false);
-    //    animator.SetFloat("Shimmy", 0f);
+        ignoredLedge = currentLedge;     // no te reagarras a ella hasta aterrizar
+        currentLedge = null;
 
-    //    currentLedge = null;
-    //    nearbyLedge = null;
-    //    nextGrabTime = Time.time + grabCooldown;
-    //    verticalVelocity = 0f;
-    //    groundedTimer = 0f;
-    //    grabBlend = 1f;
-    //    state = PlayerState.Airborne;
-    //}
+        controller.enabled = true;
+        animator.SetBool("Hanging", false);
+        animator.SetBool("Climbing", false);
+        animator.SetFloat("Shimmy", 0f);
+
+        nextGrabTime = Time.time + grabCooldown;
+        verticalVelocity = -1f;
+        groundedTimer = 0f;
+        grabBlend = 1f;
+        state = PlayerState.Airborne;
+    }
+
+    // ---------- Cornisa: subir ----------
+    private void TryClimb()
+    {
+        if (currentLedge == null || currentLedge.topPoint == null) return;
+
+        // Destino: sobre el punto de la cornisa donde estás, adentrado topInset, a la altura de TopPoint
+        Vector3 top = currentLedge.PointAt(ledgeT) - currentLedge.Normal * topInset;
+        top.y = currentLedge.topPoint.position.y;
+
+        // ¿Hay espacio para la cápsula?
+        Vector3 a = top + Vector3.up * (controller.radius + 0.1f);
+        Vector3 b = top + Vector3.up * (controller.height - controller.radius);
+        if (Physics.CheckCapsule(a, b, controller.radius * 0.9f, groundMask, QueryTriggerInteraction.Ignore))
+            return;
+
+        climbStart = transform.position;
+        climbEnd = top;
+        climbTimer = 0f;
+        state = PlayerState.Climbing;
+
+        animator.SetBool("Climbing", true);
+        animator.SetTrigger("ClimbUp");
+    }
+
+    private void UpdateClimb()
+    {
+        climbTimer += Time.deltaTime;
+        float t = Mathf.Clamp01(climbTimer / climbDuration);
+
+        // Primero sube en vertical, luego avanza sobre la cornisa
+        Vector3 mid = new Vector3(climbStart.x, climbEnd.y, climbStart.z);
+        Vector3 pos;
+        if (t < verticalPhase)
+            pos = Vector3.Lerp(climbStart, mid, Mathf.SmoothStep(0f, 1f, t / verticalPhase));
+        else
+            pos = Vector3.Lerp(mid, climbEnd, Mathf.SmoothStep(0f, 1f, (t - verticalPhase) / (1f - verticalPhase)));
+
+        transform.position = pos;
+
+        if (t >= 1f) FinishClimb();
+    }
+
+    private void FinishClimb()
+    {
+        transform.position = climbEnd;
+        controller.enabled = true;
+
+        animator.SetBool("Hanging", false);
+        animator.SetBool("Climbing", false);
+        animator.SetBool("Grounded", true);
+
+        ignoredLedge = currentLedge;
+        currentLedge = null;
+        horizontalVelocity = Vector3.zero;
+        verticalVelocity = GroundedStick;
+        groundedTimer = coyoteTime;
+        nextGrabTime = Time.time + grabCooldown;
+        state = PlayerState.Grounded;
+    }
 
     // ---------- Input ----------
     private void OnMove(InputValue value) => moveInput = value.Get<Vector2>();
     private void OnRun(InputValue value) => running = value.isPressed;
 
-    // Crea una acción "Drop" en tu Input Actions para soltarte
-    //private void OnDrop(InputValue value)
-    //{
-    //    if (value.isPressed && state == PlayerState.Ledge && grabBlend >= 1f) ReleaseLedge();
-    //}
+    // Acción "Drop" en el Input Actions
+    private void OnDrop(InputValue value)
+    {
+        if (value.isPressed && state == PlayerState.Ledge && grabBlend >= 1f) ReleaseLedge();
+    }
 
     private void OnJump(InputValue value)
     {
         if (value.isPressed)
         {
+            if (state == PlayerState.Ledge)
+            {
+                if (grabBlend >= 1f) TryClimb();
+                return;
+            }
+
             if (!canPlayerMove || state != PlayerState.Grounded) return;
 
             verticalVelocity = Mathf.Sqrt(minJumpHeight * -2f * Gravity);
@@ -331,6 +409,14 @@ public class Player : MonoBehaviour
         }
     }
 
+    // ---------- Gizmos ----------
+    private void OnDrawGizmosSelected()
+    {
+        if (gripPoint == null) return;
+        Gizmos.color = Color.cyan;
+        Gizmos.DrawWireSphere(gripPoint.position + transform.forward * sensorForward, sensorRadius);
+    }
+
     private void OnDrawGizmos()
     {
         if (currentLedge == null) return;
@@ -338,8 +424,5 @@ public class Player : MonoBehaviour
         Gizmos.DrawSphere(currentLedge.PointAt(ledgeT), 0.08f);
         Gizmos.color = Color.red;
         Gizmos.DrawSphere(transform.position, 0.08f);
-        if (gripPoint == null) return;
-        Gizmos.color = Color.cyan;
-        Gizmos.DrawWireSphere(gripPoint.position + transform.forward * sensorForward, sensorRadius);
     }
 }
