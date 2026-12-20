@@ -1,13 +1,12 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
 
-// Cámara en tercera persona: el pivote (independiente del personaje) recibe yaw y pitch
-// y sigue al personaje. El cuerpo NO gira con el ratón; lo orienta Player según el movimiento.
-// Este script va en el personaje (necesita PlayerInput). CameraPivot NO debe ser hijo del personaje.
+// Cámara en tercera persona. El pivote recibe yaw y pitch y sigue al personaje.
 [RequireComponent(typeof(PlayerInput))]
 public class PlayerLook : MonoBehaviour
 {
     [SerializeField] private Transform cameraPivot;
+    [SerializeField] private Vector3 pivotOffset = new Vector3(0f, 1.5f, 0f);
 
     [Header("Mando (grados por segundo)")]
     [SerializeField] private float stickSpeed = 220f;
@@ -19,6 +18,7 @@ public class PlayerLook : MonoBehaviour
     [SerializeField] private float maxPitch = 70f;
     [SerializeField] private bool invertY = false;
 
+    private Player player;
     private InputAction lookAction;
     private Vector2 lookInput;
     private bool fromMouse;
@@ -27,6 +27,7 @@ public class PlayerLook : MonoBehaviour
 
     private void Awake()
     {
+        player = GetComponent<Player>();
         lookAction = GetComponent<PlayerInput>().actions["Look"];
         yaw = cameraPivot.eulerAngles.y;
         pitch = 15f;
@@ -41,6 +42,8 @@ public class PlayerLook : MonoBehaviour
     private void LateUpdate()
     {
         Vector2 delta;
+
+        // El raton da un desplazamiento por frame, el mando una velocidad
         if (fromMouse)
         {
             delta = lookInput * mouseSensitivity;
@@ -54,6 +57,7 @@ public class PlayerLook : MonoBehaviour
         yaw += delta.x;
         pitch = Mathf.Clamp(pitch + (invertY ? delta.y : -delta.y), minPitch, maxPitch);
 
+        cameraPivot.position = player.FocusPosition + pivotOffset;
         cameraPivot.rotation = Quaternion.Euler(pitch, yaw, 0f);
     }
 }
